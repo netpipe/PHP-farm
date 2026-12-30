@@ -1,0 +1,18 @@
+# Simplest way: PHP's own web server as a service (fine for home / LAN; for a domain + HTTPS use nginx or apache)
+# /etc/systemd/system/qemu-farm.service   then: systemctl daemon-reload && systemctl enable --now qemu-farm
+[Unit]
+Description=QEMU farm panel
+After=network.target
+
+[Service]
+User=farm
+Group=farm
+SupplementaryGroups=kvm
+WorkingDirectory=/opt/qemu-farm
+# several workers, so one slow request (a VM shutting down) never blocks the others
+Environment=PHP_CLI_SERVER_WORKERS=8
+ExecStart=/usr/bin/php -S 0.0.0.0:8080 index.php
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

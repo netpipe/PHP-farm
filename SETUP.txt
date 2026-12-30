@@ -1,0 +1,50 @@
+QEMU-FARM (PHP-farm) - SETUP GUIDE
+
+WHERE IT RUNS
+  A Linux machine or VPS where you are root: it starts real virtual machines with QEMU.
+  Not on shared web hosting (they don't let PHP start programs).
+  For fast VMs the machine needs KVM (/dev/kvm): any normal PC/server with virtualization on in the BIOS,
+  or a VPS that offers "nested virtualization". Without KVM it still works, but VMs are 10-50x slower.
+
+1. INSTALL (Debian / Ubuntu; on Fedora use dnf with the same names)
+     apt install qemu-system-x86 qemu-utils php-cli php-sqlite3
+   (for nginx/apache also php-fpm, see step 5)
+
+2. PUT THE PANEL IN PLACE
+     mkdir -p /opt/qemu-farm/isos && cp index.php /opt/qemu-farm/
+   Open index.php and at the top change 'master_passphrase' (it encrypts the user store).
+   Better: keep the data outside the web folder, e.g. 'data_dir' => '/var/lib/qemu-farm' (create it, owned by the
+   user that runs PHP).
+
+3. KVM ACCESS FOR THE USER THAT RUNS PHP
+     usermod -aG kvm www-data        (nginx/apache with php-fpm; then: systemctl restart php8.3-fpm)
+     usermod -aG kvm farm            (the service in config/qemu-farm.service)
+   The panel header then says "QEMU + KVM". If it says "no KVM: emulation", this step is missing or the machine
+   has no KVM.
+
+4. INSTALL IMAGES (ISO files)
+   Put installer ISOs in the isos folder, named after the image in the "new VPS" list:
+     isos/debian-12.iso   isos/ubuntu-24.04.iso   isos/alpine-3.20.iso   isos/freebsd-14.iso   isos/tinycore.iso
+   A new VM boots its ISO automatically while its disk is empty (= the installer). Once an OS is installed it boots
+   from its disk. "start from ISO" on a stopped VM boots the CD once (reinstall / rescue).
+   Use the SCREEN view to click through graphical installers. The serial CONSOLE works for systems that print on
+   the serial port (Alpine virt, or a Linux with console=ttyS0).
+
+5. RUN IT - pick one
+   a) Quick test, no web server:   cd /opt/qemu-farm && PHP_CLI_SERVER_WORKERS=8 php -S 0.0.0.0:8080 index.php
+      open http://the-machine:8080 , register: the first account becomes admin.
+   b) As a service (home / LAN):   config/qemu-farm.service (create the user "farm": useradd -r -m farm)
+   c) On a domain with HTTPS (a "vhost"): install nginx (or apache) + php-fpm, copy config/nginx-farm.conf (or
+      config/apache-farm.conf), set your domain + folder, then certbot for HTTPS. The configs make sure only
+      index.php is served and the data / ISO folders can never be downloaded.
+   php-fpm: make sure exec and shell_exec are not in disable_functions (php.ini); the panel needs them to start QEMU.
+
+6. VM NETWORK
+   Each VM has internet through QEMU's built-in NAT. Its SSH (port 22) is forwarded to 127.0.0.1:22000+N on the host
+   (N = VM number, shown on the card). From your PC: ssh -J you@host -p 22000+N root@localhost
+   (bridged networking with a real IP per VM is possible but needs root setup on the host: ask if you want it.)
+
+7. SECURITY NOTES
+   - Change master_passphrase before the first login, and run behind HTTPS (5c) when reachable from the internet.
+   - The first account that registers becomes admin: register yourself right after installing.
+   - VMs run as the PHP user, with the limits you set per VM (max 8 VMs per user in the config).

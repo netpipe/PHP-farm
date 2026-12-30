@@ -104,8 +104,10 @@ function db_load(): void {
         $plain = openssl_decrypt($ct, 'aes-256-gcm', derive_key(), OPENSSL_RAW_DATA, $iv, $tag);
         if ($plain === false) die('vault: wrong passphrase or corrupt store');
         file_put_contents($tmp, $plain, LOCK_EX);
+        $GLOBALS['db_hash'] = sha1($plain);
     } else {
         file_put_contents($tmp, '');
+        $GLOBALS['db_hash'] = '';
     }
     @chmod($tmp, 0600);
     $GLOBALS['db_tmp'] = $tmp;
@@ -127,17 +129,24 @@ function db_load(): void {
     $pdo->exec('CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
         username TEXT, msg TEXT NOT NULL, ts INTEGER NOT NULL)');
+    $pdo->exec('CREATE TABLE IF NOT EXISTS login_fail (k TEXT NOT NULL, ts INTEGER NOT NULL)');
     $GLOBALS['pdo'] = $pdo;
 }
 
 function db(): PDO { return $GLOBALS['pdo']; }
 
 function db_save_shutdown(): void {
+    if (!empty($GLOBALS['db_released'])) return;      // already saved + unlocked by db_release()
     try {
         unset($GLOBALS['pdo']);                       // release sqlite handle
         $tmp = $GLOBALS['db_tmp'] ?? null;
         if ($tmp && is_file($tmp)) {
             $plain = (string)file_get_contents($tmp);
+            if (sha1($plain) === ($GLOBALS['db_hash'] ?? null)) {   // nothing changed: no re-encryption, no write
+                @unlink($tmp);
+                if (!empty($GLOBALS['lock_fp'])) { flock($GLOBALS['lock_fp'], LOCK_UN); fclose($GLOBALS['lock_fp']); $GLOBALS['lock_fp'] = null; }
+                return;
+            }
             $iv  = random_bytes(12);
             $tag = '';
             $ct  = openssl_encrypt($plain, 'aes-256-gcm', derive_key(), OPENSSL_RAW_DATA, $iv, $tag);
@@ -148,8 +157,24 @@ function db_save_shutdown(): void {
             rename($t, vault_path());
             @unlink($tmp);
         }
-        if (!empty($GLOBALS['lock_fp'])) { flock($GLOBALS['lock_fp'], LOCK_UN); fclose($GLOBALS['lock_fp']); }
+        if (!empty($GLOBALS['lock_fp'])) { flock($GLOBALS['lock_fp'], LOCK_UN); fclose($GLOBALS['lock_fp']); $GLOBALS['lock_fp'] = null; }
     } catch (Throwable $e) { error_log('vault save failed: '.$e->getMessage()); }
+}
+
+// Save the store and let other requests in BEFORE slow work (waiting for a VM, serial / screen I/O).
+// Every request holds one global lock while it has the store open; without this one user's "stop"
+// (up to 8 s) or a console poll froze the panel for everybody.
+function db_release(): void {
+    if (!empty($GLOBALS['db_released'])) return;
+    db_save_shutdown();
+    $GLOBALS['db_released'] = true;
+}
+// take the lock again and re-open the (possibly changed) store, e.g. to record "stopped" after a wait
+function db_reacquire(): void {
+    if (empty($GLOBALS['db_released'])) return;
+    $GLOBALS['lock_fp'] = acquire_lock();
+    db_load();
+    $GLOBALS['db_released'] = false;
 }
 
 /* ============================== HELPERS =================================== */
@@ -254,12 +279,35 @@ function own_vm(array $me, int $id): array {
 
 /* ======================= CONSOLE BUFFER =================================== */
 
-function buf_path(array $vm): string { return cfg('data_dir').'/c_'.$vm['id'].'.buf'; }
-function buf_read(array $vm): string { $p = buf_path($vm); return is_file($p) ? (string)file_get_contents($p) : ''; }
-function buf_clear(array $vm): void { @unlink(buf_path($vm)); }
+// sim: the panel writes the console text itself. qemu: QEMU writes the guest's serial output into
+// this file (chardev logfile) even while nobody watches; the old version only caught what the guest
+// printed during the 0.2 s each poll was connected, everything else was lost.
+function buf_path(array $vm): string {
+    return cfg('data_dir').'/c_'.$vm['id'].(($vm['backend'] ?? '') === 'qemu' ? '.log' : '.buf');
+}
+function buf_read(array $vm, int $max = 16000): string {
+    $p = buf_path($vm);
+    if (!is_file($p)) return '';
+    $size = filesize($p);
+    $fp = fopen($p, 'rb');
+    if (!$fp) return '';
+    if ($size > $max) fseek($fp, $size - $max);
+    $s = (string)stream_get_contents($fp);
+    fclose($fp);
+    return $s;
+}
+function buf_clear(array $vm): void {
+    $p = buf_path($vm);
+    if (is_file($p)) { $fp = fopen($p, 'c'); if ($fp) { ftruncate($fp, 0); fclose($fp); } }   // QEMU keeps appending
+}
 function buf_append(array $vm, string $s): void {
     if ($s === '') return;
     $p = buf_path($vm);
+    if (($vm['backend'] ?? '') === 'qemu') {
+        if (is_file($p) && filesize($p) > 4000000) buf_clear($vm);   // keep the log from growing forever
+        file_put_contents($p, $s, FILE_APPEND | LOCK_EX);
+        return;
+    }
     $cur = is_file($p) ? (string)file_get_contents($p) : '';
     $cur .= $s;
     if (strlen($cur) > 16000) $cur = substr($cur, -10000);
@@ -268,30 +316,56 @@ function buf_append(array $vm, string $s): void {
 
 /* ======================= QEMU BACKEND ===================================== */
 
-function qmp_drain($fp, float $budget = 1.5): string {
-    $buf = ''; $end = microtime(true) + $budget;
+// QMP speaks one JSON object per line: wait for the greeting / the reply, skip async events.
+// (The old reader waited for "QMP_capabilities", which the greeting never contains, so every
+// command cost ~0.45 s of timeouts; far too slow for a live screen.)
+function qmp_read($fp, float $budget = 2.0): ?array {
+    $end = microtime(true) + $budget;
     while (microtime(true) < $end) {
-        $c = fread($fp, 8192);
-        if ($c !== false && $c !== '') {
-            $buf .= $c;
-            if (str_contains($buf, '"return"') || str_contains($buf, '"error"') || str_contains($buf, 'QMP_capabilities')) break;
-            $end = min($end, microtime(true) + 0.4);
-        } else usleep(25000);
+        $line = fgets($fp);
+        if ($line === false) { if (feof($fp)) return null; usleep(2000); continue; }
+        $j = json_decode($line, true);
+        if (!is_array($j) || isset($j['event'])) continue;
+        return $j;
     }
-    return $buf;
+    return null;
+}
+function qmp_open(string $sock) {
+    if ($sock === '' || !file_exists($sock)) return null;
+    $fp = @stream_socket_client('unix://'.$sock, $en, $es, 2.0);
+    if (!$fp) return null;
+    stream_set_timeout($fp, 2);
+    $hello = qmp_read($fp);
+    if (!isset($hello['QMP'])) { fclose($fp); return null; }
+    fwrite($fp, json_encode(['execute' => 'qmp_capabilities'])."\n");
+    $r = qmp_read($fp);
+    if (!isset($r['return'])) { fclose($fp); return null; }
+    return $fp;
+}
+function qmp_cmd($fp, array $cmd, float $budget = 3.0): array {
+    fwrite($fp, json_encode($cmd)."\n");
+    $r = qmp_read($fp, $budget);
+    if ($r === null) return ['ok' => false, 'err' => 'no reply from monitor'];
+    if (isset($r['error'])) return ['ok' => false, 'err' => (string)($r['error']['desc'] ?? 'error'), 'raw' => $r];
+    return ['ok' => true, 'return' => $r['return'] ?? null];
+}
+function qmp_exec(string $sock, array $cmd): array {
+    $fp = qmp_open($sock);
+    if (!$fp) return ['ok' => false, 'err' => 'monitor unreachable'];
+    $r = qmp_cmd($fp, $cmd);
+    fclose($fp);
+    return $r;
 }
 
-function qmp_exec(string $sock, array $cmd): array {
-    $fp = @stream_socket_client('unix://'.$sock, $en, $es, 2.0);
-    if (!$fp) return ['ok' => false, 'err' => 'monitor unreachable'];
-    stream_set_timeout($fp, 2);
-    qmp_drain($fp);                                            // greeting
-    fwrite($fp, json_encode(['execute' => 'qmp_capabilities'])."\r\n");
-    qmp_drain($fp);
-    fwrite($fp, json_encode($cmd)."\r\n");
-    $resp = qmp_drain($fp);
+function serial_send(string $sock, string $input): bool {
+    if ($input === '' || $sock === '' || !file_exists($sock)) return false;
+    $fp = @stream_socket_client('unix://'.$sock, $en, $es, 1.0);
+    if (!$fp) return false;
+    fwrite($fp, $input);
+    fflush($fp);
+    usleep(30000);                                   // let QEMU take it before we hang up
     fclose($fp);
-    return ['ok' => str_contains($resp, '"return"'), 'raw' => $resp];
+    return true;
 }
 
 function serial_io(string $sock, ?string $input, int $readMs = 220): string {
@@ -311,10 +385,28 @@ function serial_io(string $sock, ?string $input, int $readMs = 220): string {
 
 function disk_path(array $vm): string { return cfg('data_dir').'/disk_'.$vm['id'].'.qcow2'; }
 
-function qemu_start(array $vm): array {
+// QEMU refuses unix socket paths longer than ~107 bytes: with the panel in a deep folder no VM could
+// start ("UNIX socket path ... is too long"). Then the sockets go to a short folder under /tmp.
+function sock_dir(): string {
+    $d = cfg('data_dir').'/sock';
+    if (strlen($d) + 24 > 100) {
+        $d = sys_get_temp_dir().'/qfarm-'.substr(sha1((string)realpath(cfg('data_dir'))), 0, 10);
+        if (!is_dir($d)) @mkdir($d, 0700, true);
+    }
+    return $d;
+}
+function iso_for(array $vm): ?string {
+    $iso = cfg('iso_dir').'/'.$vm['os'].'.iso';
+    return is_file($iso) ? $iso : null;
+}
+// KVM makes VMs 10-50x faster than pure emulation (TCG); the old version never asked for it
+function kvm_ok(): bool { return is_readable('/dev/kvm') && is_writable('/dev/kvm'); }
+function accel_args(): array { return kvm_ok() ? ['-accel', 'kvm', '-cpu', 'host'] : ['-accel', 'tcg']; }
+
+function qemu_start(array $vm, bool $fromIso = false): array {
     $bin = qemu_bin(); $img = qemu_img_bin();
     if (!$bin || !$img) throw new ApiError('qemu binaries not found — set sim=force or install qemu');
-    $sd = cfg('data_dir').'/sock';
+    $sd = sock_dir();
     $serial = "$sd/{$vm['id']}.serial"; $qmp = "$sd/{$vm['id']}.qmp"; $pf = "$sd/{$vm['id']}.pid";
     @unlink($serial); @unlink($qmp); @unlink($pf);
 
@@ -327,24 +419,31 @@ function qemu_start(array $vm): array {
         '-drive', 'file='.$disk.',if=virtio,format=qcow2',
         '-netdev', 'user,id=n0,hostfwd=tcp:127.0.0.1:'.(22000 + (int)$vm['id']).'-:22',
         '-device', 'virtio-net-pci,netdev=n0',
-        '-serial', 'unix:'.$serial.',server,nowait',
+        '-chardev', 'socket,id=ser0,path='.$serial.',server=on,wait=off,logfile='.buf_path($vm).',logappend=on',
+        '-serial', 'chardev:ser0',
         '-qmp',    'unix:'.$qmp.',server,nowait',
-        '-display', 'none', '-daemonize', '-pidfile', $pf];
-    $iso = cfg('iso_dir').'/'.$vm['os'].'.iso';
-    if (is_file($iso)) array_push($args, '-cdrom', $iso, '-boot', 'd');
+        '-display', 'none', '-vga', 'std',            // no window, but a screen the panel can show
+        '-usb', '-device', 'usb-tablet',              // absolute mouse for the screen view
+        '-daemonize', '-pidfile', $pf];
+    array_splice($args, 1, 0, accel_args());
+    $iso = iso_for($vm);
+    // disk first, CD second: a new (empty) disk falls through to the installer, an installed system
+    // boots from disk. The old "-boot d" started the installer again on every start.
+    if ($iso) array_push($args, '-cdrom', $iso, '-boot', $fromIso ? 'order=cd,once=d' : 'order=cd');
+    elseif ($fromIso) throw new ApiError('no ISO for '.$vm['os'].' (expected '.cfg('iso_dir').'/'.$vm['os'].'.iso)');
 
+    buf_clear($vm);
+    buf_append($vm, "[farm] launching {$vm['name']} · ".(kvm_ok() ? 'KVM' : 'TCG emulation (no /dev/kvm access: slow)')
+        .($iso ? ' · cd '.basename($iso).($fromIso ? ' (boot from CD)' : '') : '')."\r\n");
     $r = run_cmd($args);
-    if (!$r['ok']) throw new ApiError('qemu launch failed: '.substr($r['err'], 0, 200));
-    usleep(500000);
-    $pid = (int)@file_get_contents($pf);
+    if (!$r['ok']) throw new ApiError('qemu launch failed: '.substr($r['err'], 0, 300));
+    $pid = 0;
+    for ($i = 0; $i < 20 && $pid <= 0; $i++) { usleep(50000); $pid = (int)@file_get_contents($pf); }
     if ($pid <= 0 || !pid_alive($pid)) throw new ApiError('qemu exited immediately — check iso/args');
 
     db()->prepare('UPDATE vms SET state="running", pid=?, serial_sock=?, qmp_sock=?, started_at=? WHERE id=?')
         ->execute([$pid, $serial, $qmp, time(), $vm['id']]);
-    buf_clear($vm);
-    buf_append($vm, "[farm] launching {$vm['name']} · qemu pid {$pid} · serial attached\r\n");
-    $chunk = serial_io($serial, null, 500);
-    if ($chunk !== '') buf_append($vm, $chunk);
+    buf_append($vm, "[farm] qemu pid {$pid} · serial attached\r\n");
     return ['state' => 'running', 'pid' => $pid];
 }
 
@@ -356,11 +455,15 @@ function qemu_power(array $vm, string $op): array {
     switch ($op) {
         case 'start':
             return qemu_start($vm);
+        case 'start_iso':
+            return qemu_start($vm, true);
         case 'stop':
             qmp_exec((string)$vm['qmp_sock'], ['execute' => 'system_powerdown']);
+            db_release();                                // others may use the panel while this VM shuts down
             $deadline = time() + 8;
             while (time() < $deadline && pid_alive($pid)) usleep(200000);
             if (pid_alive($pid)) kill_pid($pid, 15);
+            db_reacquire();
             $mark_stopped();
             buf_append($vm, "\r\n[farm] powered off\r\n");
             return ['state' => 'stopped'];
@@ -599,17 +702,20 @@ function api_dispatch(): void {
         $act  = (string)($req['action'] ?? '');
 
         $public = ['ping', 'me', 'login', 'register'];
-        $csrfed = ['logout','vms','vm_create','vm_power','vm_delete','console','console_clear','stats','events'];
+        $csrfed = ['logout','vms','vm_create','vm_power','vm_delete','console','console_clear','stats','events','screen','input'];
         if (!in_array($act, $public, true)) {
             $me = require_auth();
             if (in_array($act, $csrfed, true)) require_csrf($req);
         } else {
             $me = current_user();
         }
+        // PHP keeps the session file locked until the request ends: one tab polling the console or
+        // the screen would make every other request of the same user wait. Only these change it:
+        if (!in_array($act, ['login', 'register', 'logout'], true)) session_write_close();
 
         switch ($act) {
             case 'ping':
-                json_out(['backend' => backend_mode(),
+                json_out(['backend' => backend_mode(), 'kvm' => kvm_ok(),
                            'need_setup' => (int)db()->query('SELECT COUNT(*) c FROM users')->fetch()['c'] === 0,
                            'warn_key' => cfg('master_passphrase') === 'CHANGE-ME-please',
                            'version' => APP_VER]);
@@ -629,6 +735,8 @@ function api_dispatch(): void {
             case 'console_clear': json_out(act_console_clear($req, $me));
             case 'stats':         json_out(act_stats());
             case 'events':        json_out(act_events($me));
+            case 'screen':        json_out(act_screen($req, $me));
+            case 'input':         json_out(act_input($req, $me));
             default: throw new ApiError('unknown action');
         }
     } catch (ApiError $e) {
@@ -662,18 +770,31 @@ function act_register(array $req): array {
     return ['ok' => true, 'user' => $u, 'csrf' => $_SESSION['csrf']];
 }
 
+function client_ip(): string { return (string)($_SERVER['REMOTE_ADDR'] ?? '?'); }
+function login_failures(string $k, int $window): int {
+    $st = db()->prepare('SELECT COUNT(*) c FROM login_fail WHERE k = ? AND ts > ?');
+    $st->execute([$k, time() - $window]);
+    return (int)$st->fetch()['c'];
+}
 function act_login(array $req): array {
-    if (($_SESSION['fails'] ?? 0) >= 5 && time() - ($_SESSION['fail_ts'] ?? 0) < 300) {
-        throw new ApiError('too many attempts — wait a few minutes');
-    }
     $user = strtolower(trim((string)($req['username'] ?? '')));
     $pass = (string)($req['password'] ?? '');
+    db()->prepare('DELETE FROM login_fail WHERE ts < ?')->execute([time() - 3600]);
+    $kUser = client_ip().'|'.$user; $kIp = client_ip();
+    // per IP + name (5 / 5 min) and per IP (30 / 15 min); the old counter lived in the session, so a
+    // script that simply dropped the cookie could guess passwords without limit
+    if (login_failures($kUser, 300) >= 5 || login_failures($kIp, 900) >= 30
+        || (($_SESSION['fails'] ?? 0) >= 5 && time() - ($_SESSION['fail_ts'] ?? 0) < 300)) {
+        throw new ApiError('too many attempts — wait a few minutes');
+    }
     $st = db()->prepare('SELECT * FROM users WHERE username = ?');
     $st->execute([$user]);
     $row = $st->fetch();
     if (!$row || !password_verify($pass, $row['pass_hash'])) {
         $_SESSION['fails'] = ($_SESSION['fails'] ?? 0) + 1;
         $_SESSION['fail_ts'] = time();
+        $ins = db()->prepare('INSERT INTO login_fail (k, ts) VALUES (?, ?)');
+        $ins->execute([$kUser, time()]); $ins->execute([$kIp, time()]);
         throw new ApiError('invalid credentials');
     }
     unset($_SESSION['fails']);
@@ -695,8 +816,25 @@ function act_vms(array $me): array {
             $v['state'] = 'stopped'; $v['started_at'] = null;
         }
         $v['sshport'] = 22000 + (int)$v['id'];
+        $v['iso'] = iso_for($v) !== null;
+        $v['cpu'] = ($v['backend'] === 'qemu' && $v['state'] === 'running') ? vm_cpu($v) : null;
     }
-    return ['vms' => $rows, 'backend' => backend_mode()];
+    return ['vms' => $rows, 'backend' => backend_mode(), 'kvm' => kvm_ok()];
+}
+
+// real CPU use of a VM's qemu process (% of one core) since the last look; the card graph used to be Math.random()
+function vm_cpu(array $vm): ?float {
+    $pid = (int)$vm['pid'];
+    $stat = @file_get_contents("/proc/$pid/stat");
+    if ($stat === false) return null;
+    $f = explode(' ', substr($stat, strrpos($stat, ')') + 2));
+    $ticks = (int)$f[11] + (int)$f[12];               // utime + stime
+    $now = microtime(true);
+    $file = cfg('data_dir').'/cpu_'.$vm['id'];
+    $prev = @json_decode((string)@file_get_contents($file), true);
+    @file_put_contents($file, json_encode([$ticks, $now, $pid]));
+    if (!is_array($prev) || $prev[2] !== $pid || $now - $prev[1] < 0.5) return null;
+    return round(max(0, ($ticks - $prev[0]) / 100 / ($now - $prev[1]) * 100), 1);
 }
 
 function act_vm_create(array $req, array $me): array {
@@ -722,10 +860,11 @@ function act_vm_create(array $req, array $me): array {
 function act_vm_power(array $req, array $me): array {
     $vm = own_vm($me, (int)($req['id'] ?? 0));
     $op = (string)($req['op'] ?? '');
-    if (!in_array($op, ['start','stop','reset','kill'], true)) throw new ApiError('bad op');
-    if ($vm['state'] === 'running' && $op === 'start') return ['state' => 'running'];
-    if ($vm['state'] === 'stopped' && $op !== 'start') throw new ApiError('machine is off');
-    $r = $vm['backend'] === 'qemu' ? qemu_power($vm, $op) : sim_power($vm, $op);
+    if (!in_array($op, ['start','start_iso','stop','reset','kill'], true)) throw new ApiError('bad op');
+    $starting = $op === 'start' || $op === 'start_iso';
+    if ($vm['state'] === 'running' && $starting) return ['state' => 'running'];
+    if ($vm['state'] === 'stopped' && !$starting) throw new ApiError('machine is off');
+    $r = $vm['backend'] === 'qemu' ? qemu_power($vm, $op) : sim_power($vm, $op === 'start_iso' ? 'start' : $op);
     log_ev((int)$me['id'], $me['username'], "'{$vm['name']}' → {$op} ({$vm['backend']})");
     return ['state' => $r['state'], 'output' => buf_read($vm)];
 }
@@ -738,7 +877,8 @@ function act_vm_delete(array $req, array $me): array {
         }
     } catch (Throwable $e) { /* proceed with removal */ }
     foreach ([disk_path($vm), buf_path($vm), (string)$vm['serial_sock'], (string)$vm['qmp_sock'],
-              cfg('data_dir').'/sock/'.$vm['id'].'.pid'] as $f) { if ($f && is_file($f)) @unlink($f); }
+              sock_dir().'/'.$vm['id'].'.pid', cfg('data_dir').'/scr_'.$vm['id'].'.png', cfg('data_dir').'/cpu_'.$vm['id']]
+             as $f) { if ($f && file_exists($f)) @unlink($f); }
     db()->prepare('DELETE FROM vms WHERE id=?')->execute([$vm['id']]);
     log_ev((int)$me['id'], $me['username'], "deleted '{$vm['name']}'");
     return ['ok' => true];
@@ -774,9 +914,9 @@ function act_console(array $req, array $me): array {
             }
         }
     } else {
+        db_release();                                     // only files from here on: let other requests in
         if ($vm['state'] === 'running') {
-            $chunk = serial_io((string)$vm['serial_sock'], $hasInput ? $input : null);
-            if ($chunk !== '') buf_append($vm, $chunk);
+            if ($hasInput && $input !== '') { serial_send((string)$vm['serial_sock'], $input); usleep(150000); }
         } elseif ($hasInput && $input !== '') {
             buf_append($vm, $input."\r\n[farm] no carrier — machine is powered off\r\n");
         }
@@ -804,9 +944,75 @@ function act_stats(): array {
         'vms' => count($all), 'running' => count($run),
         'ram_alloc' => array_sum(array_column($all, 'ram_mb')), 'ram_live' => array_sum(array_column($run, 'ram_mb')),
         'vcpu_alloc' => array_sum(array_column($all, 'vcpu')), 'vcpu_live' => array_sum(array_column($run, 'vcpu')),
-        'backend' => backend_mode(), 'qemu' => qemu_bin() ?: null, 'php' => PHP_VERSION,
+        'backend' => backend_mode(), 'qemu' => qemu_bin() ?: null, 'php' => PHP_VERSION, 'kvm' => kvm_ok(),
         'cipher' => 'AES-256-GCM', 'host' => $host,
     ];
+}
+
+/* ---------- screen view: QEMU screenshots + keyboard / mouse through the QMP monitor ---------- */
+function act_screen(array $req, array $me): array {
+    $vm = own_vm($me, (int)($req['id'] ?? 0));
+    db_release();
+    if ($vm['backend'] !== 'qemu') throw new ApiError('the screen view needs a real QEMU VM (this one is simulated)');
+    if ($vm['state'] !== 'running') return ['state' => 'stopped'];
+    $file = cfg('data_dir').'/scr_'.$vm['id'].'.png';
+    $fp = qmp_open((string)$vm['qmp_sock']);
+    if (!$fp) throw new ApiError('monitor unreachable (VM starting or stopping?)');
+    $r = qmp_cmd($fp, ['execute' => 'screendump', 'arguments' => ['filename' => $file, 'format' => 'png']]);
+    fclose($fp);
+    if (!$r['ok']) throw new ApiError('screenshot failed: '.($r['err'] ?? '?'));
+    $png = (string)@file_get_contents($file);
+    if ($png === '') throw new ApiError('screenshot failed');
+    $hash = substr(sha1($png), 0, 16);
+    $size = @getimagesizefromstring($png) ?: [0, 0];
+    if (($req['have'] ?? '') === $hash) return ['state' => 'running', 'same' => true, 'hash' => $hash, 'w' => $size[0], 'h' => $size[1]];
+    return ['state' => 'running', 'hash' => $hash, 'w' => $size[0], 'h' => $size[1], 'img' => 'data:image/png;base64,'.base64_encode($png)];
+}
+
+function act_input(array $req, array $me): array {
+    $vm = own_vm($me, (int)($req['id'] ?? 0));
+    db_release();
+    if ($vm['backend'] !== 'qemu' || $vm['state'] !== 'running') throw new ApiError('machine is not running');
+    $events = [];
+    $all = (array)($req['events'] ?? []);
+    $dropped = max(0, count($all) - 256);                 // a burst of typing; more is refused, and said so
+    foreach (array_slice($all, 0, 256) as $e) {
+        if (!is_array($e)) continue;
+        $t = (string)($e['t'] ?? '');
+        if ($t === 'key' && preg_match('/^[a-z0-9_]{1,20}$/', (string)($e['k'] ?? ''))) {
+            $events[] = ['type' => 'key', 'data' => ['down' => !empty($e['down']), 'key' => ['type' => 'qcode', 'data' => $e['k']]]];
+        } elseif ($t === 'move') {                        // x, y as 0..1 of the screen (usb-tablet = absolute)
+            $events[] = ['type' => 'abs', 'data' => ['axis' => 'x', 'value' => (int)round(max(0, min(1, (float)($e['x'] ?? 0))) * 32767)]];
+            $events[] = ['type' => 'abs', 'data' => ['axis' => 'y', 'value' => (int)round(max(0, min(1, (float)($e['y'] ?? 0))) * 32767)]];
+        } elseif ($t === 'btn' && in_array($e['b'] ?? '', ['left', 'middle', 'right', 'wheel-up', 'wheel-down'], true)) {
+            $events[] = ['type' => 'btn', 'data' => ['down' => !empty($e['down']), 'button' => $e['b']]];
+        }
+    }
+    $fp = qmp_open((string)$vm['qmp_sock']);
+    if (!$fp) throw new ApiError('monitor unreachable');
+    if (!empty($req['cad'])) {
+        $r = qmp_cmd($fp, ['execute' => 'send-key', 'arguments' => ['keys' => [
+            ['type' => 'qcode', 'data' => 'ctrl'], ['type' => 'qcode', 'data' => 'alt'], ['type' => 'qcode', 'data' => 'delete']]]]);
+    } elseif ($events) {
+        // The guest's PS/2 keyboard queue is small: a burst of key events sent at once overflows it and
+        // the rest of the typing is lost. Feed keys in small groups with a short pause; mouse goes at once.
+        $r = ['ok' => true]; $group = []; $keys = 0;
+        foreach ($events as $ev) {
+            $group[] = $ev;
+            if ($ev['type'] === 'key' && ++$keys % 6 === 0) {
+                $r = qmp_cmd($fp, ['execute' => 'input-send-event', 'arguments' => ['events' => $group]]);
+                $group = [];
+                if (!$r['ok']) break;
+                usleep(12000);
+            }
+        }
+        if ($r['ok'] && $group) $r = qmp_cmd($fp, ['execute' => 'input-send-event', 'arguments' => ['events' => $group]]);
+    } else {
+        $r = ['ok' => true];
+    }
+    fclose($fp);
+    if (!$r['ok']) throw new ApiError('input failed: '.($r['err'] ?? '?'));
+    return ['ok' => true, 'sent' => count($events), 'dropped' => $dropped];
 }
 
 function act_events(array $me): array {
@@ -957,9 +1163,15 @@ h1,h2,h3,.disp{font-family:var(--disp)}
 .spark.off{display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-size:10px;
   letter-spacing:.3em;color:var(--faint);border-style:solid}
 .ssh-hint{font-family:var(--mono);font-size:10.5px;color:var(--faint);margin-top:8px}
+.scr{position:fixed;inset:0;z-index:70;background:rgba(3,6,9,.94);display:none;flex-direction:column}
+.scr.open{display:flex}
+.scr-body{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:14px}
+#scrImg{max-width:100%;max-height:100%;image-rendering:auto;outline:none;border:1px solid var(--line2);cursor:crosshair;background:#000}
+#scrImg:focus{border-color:var(--cyn);box-shadow:0 0 0 2px #2be0ff33}
+.scr-note{font-family:var(--mono);font-size:11px;color:var(--faint);padding:0 16px 10px}
 .ssh-hint b{color:var(--dim);font-weight:400}
-.vm-actions{display:flex;gap:8px;margin-top:14px}
-.vm-actions .btn{flex:1;padding:8px 6px;font-size:11px}
+.vm-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.vm-actions .btn{flex:1 1 auto;min-width:56px;padding:8px 6px;font-size:11px}
 .vm-actions .btn.danger{flex:0 0 38px}
 .empty{grid-column:1/-1;text-align:center;padding:70px 20px;border:1px dashed var(--line);border-radius:10px;
   font-family:var(--mono);color:var(--faint);font-size:13px}
@@ -1006,6 +1218,9 @@ h1,h2,h3,.disp{font-family:var(--disp)}
 .con-input input:focus{border-color:var(--grn);outline:none}
 
 /* ---------- modal / toasts ---------- */
+/* the hidden attribute loses against any display rule (.ovl/.auth/#hdr set their own), so the login page,
+   the header and the "new VPS" dialog could not be hidden: make hidden always win */
+[hidden]{display:none!important}
 .ovl{position:fixed;inset:0;z-index:70;background:rgba(5,9,13,.75);backdrop-filter:blur(3px);
   display:flex;align-items:center;justify-content:center;animation:fade .2s}
 @keyframes fade{from{opacity:0}}
@@ -1136,6 +1351,21 @@ h1,h2,h3,.disp{font-family:var(--disp)}
   </div>
 </div>
 
+<!-- ══════════ SCREEN ══════════ -->
+<div id="scr" class="scr" aria-hidden="true">
+  <div class="con-head">
+    <span class="led led-stop" id="scrLed"></span>
+    <div class="con-title"><b id="scrName">—</b><span id="scrSub">screen</span></div>
+    <div class="con-btns">
+      <button id="scrCad" class="ibtn warn" title="send Ctrl+Alt+Del">ctrl-alt-del</button>
+      <button id="scrCon" class="ibtn" title="serial console">console</button>
+      <button id="scrClose" class="ibtn" title="close (Esc twice)">✕</button>
+    </div>
+  </div>
+  <div class="scr-body"><img id="scrImg" tabindex="0" alt="VM screen" draggable="false"></div>
+  <div class="scr-note" id="scrNote">click the screen to type into the VM · Esc twice closes</div>
+</div>
+
 <!-- ══════════ CREATE MODAL ══════════ -->
 <div id="ovl" class="ovl" hidden>
   <div class="modal">
@@ -1196,7 +1426,7 @@ async function boot(){
   if(ping.backend==='sim'){
     $('chipBackend').textContent='backend: SIMULATION (qemu not found)';
   }else{
-    $('chipBackend').textContent='backend: QEMU/KVM LIVE';
+    $('chipBackend').textContent=ping.kvm?'backend: QEMU + KVM':'backend: QEMU (no KVM: emulation, slow)';
   }
   $('chipSetup').textContent=ping.need_setup?'store: empty — first signup = admin':'store: vault sealed ✓';
   $('chipKey').textContent=ping.warn_key?'⚠ vault key: default passphrase!':'vault key: custom ✓';
@@ -1262,7 +1492,7 @@ function renderStats(s){
 function renderNode(s){
   const h=s.host;
   $('nodeInfo').innerHTML=[
-    ['backend', s.backend==='qemu'?'qemu/kvm':'simulation'],
+    ['backend', s.backend==='qemu'?(s.kvm?'qemu + kvm':'qemu, emulation (no /dev/kvm access)'):'simulation'],
     ['qemu binary', s.qemu||'— not found —'],
     ['php', s.php],
     ['vault', s.cipher+' <span class="ok">✓ sealed</span>'],
@@ -1295,9 +1525,11 @@ function vmCard(v){
     '<div class="vm-actions">'+
     (run
       ?'<button data-act="console" class="btn cyn">console</button>'+
+       (v.backend==='qemu'?'<button data-act="screen" class="btn cyn">screen</button>':'')+
        '<button data-act="stop" class="btn">stop</button>'+
        '<button data-act="reset" class="btn ghost">reboot</button>'
       :'<button data-act="start" class="btn grn">start</button>'+
+       (v.backend==='qemu'&&v.iso?'<button data-act="start_iso" class="btn ghost" title="boot the installer / rescue CD once">start from ISO</button>':'')+
        '<button data-act="console" class="btn ghost">console</button>')+
     '<button data-act="del" class="btn ghost danger" title="delete">✕</button>'+
     '</div></article>';
@@ -1316,11 +1548,12 @@ function renderGrid(){
   list.filter(v=>v.state==='running').forEach(v=>{
     const cv=grid.querySelector('.vm[data-id="'+v.id+'"] canvas');
     if(!cv) return;
-    const s=S.series[v.id]||(S.series[v.id]=[30+Math.random()*30]);
-    const last=s[s.length-1];
-    s.push(Math.min(96,Math.max(6,last+(Math.random()*26-13))));
+    const s=S.series[v.id]||(S.series[v.id]=[]);
+    if(v.backend==='qemu'){ if(v.cpu!=null) s.push(Math.min(100,v.cpu)); }   // real CPU % of the VM
+    else { const last=s.length?s[s.length-1]:40; s.push(Math.min(96,Math.max(6,last+(Math.random()*26-13)))); }  // sim: simulated
     if(s.length>30)s.shift();
     drawSpark(cv,s,'#41e08d');
+    if(v.backend==='qemu'&&v.cpu!=null) cv.title='CPU '+v.cpu+'% of one core';
   });
 }
 function drawSpark(cv,ser,color){
@@ -1340,9 +1573,10 @@ $('grid').addEventListener('click',async e=>{
   const id=+e.target.closest('.vm').dataset.id,act=b.dataset.act;
   try{
     if(act==='console'){openConsole(id);return;}
+    if(act==='screen'){openScreen(id);return;}
     if(act==='del'){ if(!confirm('Destroy VM #'+id+' and its disk?'))return;
       await api('vm_delete',{id});toast('machine destroyed','ok');pollAll();return;}
-    if(act==='start'||act==='stop'||act==='reset'){
+    if(act==='start'||act==='start_iso'||act==='stop'||act==='reset'){
       b.disabled=true;const j=await api('vm_power',{id,op:act});
       toast('VM #'+id+' → '+act+' · '+j.state, j.state==='running'?'ok':'err');pollAll();return;}
   }catch(err){toast(err.message,'err');b.disabled=false;}
@@ -1401,7 +1635,101 @@ $('conClear').onclick=async()=>{if(S.con){try{await api('console_clear',{id:S.co
 $('conReboot').onclick=async()=>{if(!S.con)return;try{await api('vm_power',{id:S.con.id,op:'reset'});toast('reboot issued','ok');}catch(e){toast(e.message,'err')}};
 $('conOff').onclick=async()=>{if(!S.con)return;try{await api('vm_power',{id:S.con.id,op:'stop'});toast('powered off','err');pollAll();}catch(e){toast(e.message,'err')}};
 $('conClose').onclick=closeConsole;
-document.addEventListener('keydown',e=>{if(e.key==='Escape'){$('ovl').hidden=true;closeConsole();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!S.scr){$('ovl').hidden=true;closeConsole();}});
+
+/* ---------- screen view ---------- */
+const QK={Enter:'ret',Escape:'esc',Backspace:'backspace',Tab:'tab',Space:'spc',Minus:'minus',Equal:'equal',
+  BracketLeft:'bracket_left',BracketRight:'bracket_right',Backslash:'backslash',Semicolon:'semicolon',Quote:'apostrophe',
+  Backquote:'grave_accent',Comma:'comma',Period:'dot',Slash:'slash',CapsLock:'caps_lock',ShiftLeft:'shift',ShiftRight:'shift_r',
+  ControlLeft:'ctrl',ControlRight:'ctrl_r',AltLeft:'alt',AltRight:'alt_r',MetaLeft:'meta_l',MetaRight:'meta_r',
+  ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right',Insert:'insert',Delete:'delete',Home:'home',End:'end',
+  PageUp:'pgup',PageDown:'pgdn',NumLock:'num_lock',NumpadAdd:'kp_add',NumpadSubtract:'kp_subtract',NumpadMultiply:'kp_multiply',
+  NumpadDivide:'kp_divide',NumpadEnter:'kp_enter',NumpadDecimal:'kp_decimal',PrintScreen:'print',ScrollLock:'scroll_lock',
+  Pause:'pause',ContextMenu:'menu',IntlBackslash:'less'};
+function qcode(code){
+  if(/^Key[A-Z]$/.test(code))return code.slice(3).toLowerCase();
+  if(/^Digit[0-9]$/.test(code))return code.slice(5);
+  if(/^F([1-9]|1[0-2])$/.test(code))return code.toLowerCase();
+  if(/^Numpad[0-9]$/.test(code))return 'kp_'+code.slice(6);
+  return QK[code]||null;
+}
+function openScreen(id){
+  const vm=S.vms.find(v=>v.id===id);if(!vm)return;
+  S.scr={id,name:vm.name,hash:'',busy:false,q:[],frames:0,t0:Date.now(),lastEsc:0,down:new Set()};
+  $('scrName').textContent=vm.name;$('scrSub').textContent='screen · '+vm.os;
+  $('scrImg').removeAttribute('src');
+  $('scr').classList.add('open');$('scr').setAttribute('aria-hidden','false');
+  $('scrImg').focus();
+  scrLoop(S.scr);
+}
+function closeScreen(){
+  if(!S.scr)return;
+  const sc=S.scr;
+  sc.down.forEach(k=>sc.q.push({t:'key',k,down:false}));   // release held keys in the VM
+  scrFlush(sc);
+  S.scr=null;$('scr').classList.remove('open');$('scr').setAttribute('aria-hidden','true');
+}
+async function scrLoop(sc){
+  while(S.scr===sc){
+    const t=Date.now();let same=true;
+    try{
+      const j=await api('screen',{id:sc.id,have:sc.hash});
+      if(S.scr!==sc)return;
+      $('scrLed').className='led '+(j.state==='running'?'led-run':'led-stop');
+      if(j.state!=='running'){$('scrNote').textContent='machine is off';await new Promise(r=>setTimeout(r,1500));continue;}
+      if(j.img){$('scrImg').src=j.img;sc.hash=j.hash;same=false;sc.frames++;}
+      sc.w=j.w;sc.h=j.h;
+      const secs=(Date.now()-sc.t0)/1000;
+      $('scrNote').textContent=(j.w||'?')+'×'+(j.h||'?')+' · '+(sc.frames/Math.max(1,secs)).toFixed(1)+' new frames/s · '+
+        (Date.now()-t)+' ms per update · click to type, Esc twice closes';
+    }catch(e){ if(S.scr!==sc)return; $('scrNote').textContent='screen: '+e.message; await new Promise(r=>setTimeout(r,1500)); }
+    await new Promise(r=>setTimeout(r,same?250:120));      // faster while the picture changes
+  }
+}
+async function scrFlush(sc){
+  if(sc.busy||!sc.q.length)return;
+  sc.busy=true;
+  const events=sc.q.splice(0,64);
+  try{await api('input',{id:sc.id,events});}catch(e){$('scrNote').textContent='input: '+e.message;}
+  sc.busy=false;
+  if(sc.q.length)scrFlush(sc);
+}
+function scrKey(e,down){
+  const sc=S.scr;if(!sc||document.activeElement!==$('scrImg'))return;
+  if(down&&e.key==='Escape'){ if(Date.now()-sc.lastEsc<600){closeScreen();e.preventDefault();return;} sc.lastEsc=Date.now(); }
+  const k=qcode(e.code);if(!k)return;
+  e.preventDefault();e.stopPropagation();
+  if(down&&e.repeat&&sc.down.has(k)){sc.q.push({t:'key',k,down:true});scrFlush(sc);return;}
+  // the browser says Shift is on but no Shift key went down here (on-screen keyboards, Shift held while
+  // clicking into the screen): press Shift around this key so capitals and symbols still come out right
+  const mods=['shift','shift_r','ctrl','ctrl_r','alt','alt_r'];
+  if(down&&e.shiftKey&&!mods.includes(k)&&!sc.down.has('shift')&&!sc.down.has('shift_r')){
+    sc.q.push({t:'key',k:'shift',down:true});(sc.synth||(sc.synth=new Set())).add(k);
+  }
+  if(down)sc.down.add(k);else sc.down.delete(k);
+  sc.q.push({t:'key',k,down});
+  if(!down&&sc.synth&&sc.synth.delete(k))sc.q.push({t:'key',k:'shift',down:false});
+  scrFlush(sc);
+}
+document.addEventListener('keydown',e=>scrKey(e,true),true);
+document.addEventListener('keyup',e=>scrKey(e,false),true);
+function scrPos(e){const r=$('scrImg').getBoundingClientRect();return {x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height};}
+let lastMove=0;
+$('scrImg').addEventListener('mousemove',e=>{
+  const sc=S.scr;if(!sc)return;const now=Date.now();if(now-lastMove<40)return;lastMove=now;
+  const p=scrPos(e);sc.q=sc.q.filter(x=>x.t!=='move');sc.q.push({t:'move',x:p.x,y:p.y});scrFlush(sc);
+});
+const BTN=['left','middle','right'];
+$('scrImg').addEventListener('mousedown',e=>{const sc=S.scr;if(!sc)return;$('scrImg').focus();e.preventDefault();
+  const p=scrPos(e);sc.q.push({t:'move',x:p.x,y:p.y},{t:'btn',b:BTN[e.button]||'left',down:true});scrFlush(sc);});
+$('scrImg').addEventListener('mouseup',e=>{const sc=S.scr;if(!sc)return;e.preventDefault();
+  sc.q.push({t:'btn',b:BTN[e.button]||'left',down:false});scrFlush(sc);});
+$('scrImg').addEventListener('wheel',e=>{const sc=S.scr;if(!sc)return;e.preventDefault();
+  const b=e.deltaY<0?'wheel-up':'wheel-down';sc.q.push({t:'btn',b,down:true},{t:'btn',b,down:false});scrFlush(sc);},{passive:false});
+$('scrImg').addEventListener('contextmenu',e=>e.preventDefault());
+$('scrCad').onclick=async()=>{if(!S.scr)return;try{await api('input',{id:S.scr.id,cad:1});toast('Ctrl+Alt+Del sent','ok');}catch(e){toast(e.message,'err')}};
+$('scrCon').onclick=()=>{const id=S.scr&&S.scr.id;closeScreen();if(id)openConsole(id);};
+$('scrClose').onclick=closeScreen;
 
 boot();
 </script>
